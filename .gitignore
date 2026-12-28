@@ -1,0 +1,8 @@
+.env
+venv/
+.venv/
+__pycache__/
+*.pyc
+challans.db
+.streamlit/secrets.toml
+app_backup.py
