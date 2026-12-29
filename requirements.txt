@@ -1,5 +1,6 @@
 streamlit>=1.36.0
 pandas>=2.0.0
-groq>=0.11.0
 python-dotenv>=1.0.0
-pypdf
+pypdf>=5.0.0
+selenium>=4.25.0
+google-genai>=1.0.0

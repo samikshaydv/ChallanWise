@@ -12,18 +12,21 @@ try:
     from pypdf import PdfReader
 except ImportError:
     PdfReader = None
-from dotenv import load_dotenv
+try:
+    from google import genai
+except ImportError:
+    genai = None
 
 try:
-    from groq import Groq
+    from selenium import webdriver
+    from selenium.webdriver.chrome.options import Options as ChromeOptions
 except ImportError:
-    Groq = None
-
-load_dotenv()
+    webdriver = None
+    ChromeOptions = None
 BASE_DIR = Path(__file__).parent
 DB_PATH = BASE_DIR / "challans.db"
 PAYMENT_URL = "https://echallan.parivahan.gov.in/"
-MODEL = "openai/gpt-oss-20b"
+MODEL = "gemini-2.5-flash"
 
 st.set_page_config(page_title="ChallanWise | AI Challan Assistant", page_icon="🚘", layout="wide")
 
@@ -84,9 +87,32 @@ def validate_vehicle(value):
     # Broad Indian private/commercial registration pattern; vanity/special series may differ.
     return cleaned if re.fullmatch(r"[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{1,4}", cleaned) else None
 
+def get_gemini_client():
+    """Read Gemini credentials from Streamlit TOML secrets only."""
+    if genai is None:
+        return None
+    try:
+        api_key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+    except Exception:
+        api_key = ""
+    return genai.Client(api_key=api_key) if api_key else None
+
+
+def ask_gemini(prompt):
+    """Return Gemini text, or None when the service is unavailable."""
+    client = get_gemini_client()
+    if client is None:
+        return None
+    response = client.models.generate_content(
+        model=MODEL,
+        contents=prompt,
+    )
+    return (response.text or "").strip() or None
+
+
 def get_explanation(row):
-    api_key = os.getenv("GROQ_API_KEY", "").strip()
     facts = f"""
+Source: Local fictional demo database. These are NOT live government records.
 Offence: {row['offence']}
 Legal section/reference supplied by database: {row['section']}
 Recorded details: {row['recorded_details']}
@@ -94,29 +120,22 @@ Rule summary supplied by database: {row['rule_summary']}
 Fine shown in demo database: INR {row['amount']}
 Status: {row['status']}
 """
-    if api_key and Groq:
-        try:
-            client = Groq(api_key=api_key)
-            result = client.chat.completions.create(
-                model=MODEL,
-                messages=[
-                    {"role":"system","content":(
-                        "You are a careful Indian traffic-challan information assistant. "
-                        "Explain the supplied record in simple language with headings: What it means, "
-                        "Why it matters, What to verify, Next step. Use only the supplied rule summary "
-                        "and facts. Do not invent legal advice, penalties, dates, evidence, or outcomes. "
-                        "Explicitly say this is an explanation, not a legal determination. "
-                        "If the supplied information is incomplete, say so."
-                    )},
-                    {"role":"user","content":facts}
-                ],
-                temperature=0.2,
-                max_tokens=450
-            )
-            return result.choices[0].message.content, "AI explanation · Groq GPT-OSS 20B"
-        except Exception as exc:
-            return fallback_explanation(row) + f"\n\n_AI service unavailable ({type(exc).__name__}); showing the built-in explanation._", "Built-in explanation · fallback"
-    return fallback_explanation(row), "Built-in explanation · add Groq key to enable AI"
+    prompt = (
+        "You are ChallanWise Gemini AI Guide, an informational Indian traffic-challan assistant. "
+        "Explain the supplied record using headings: What it means, Why it matters, What to verify, "
+        "Next step. Use only supplied facts. Never invent legal provisions, penalties, evidence, "
+        "dates, or outcomes. Explicitly identify this as fictional demo data and say this is not "
+        "a legal determination.\n\n" + facts
+    )
+    try:
+        answer = ask_gemini(prompt)
+        if answer:
+            return answer, "AI explanation · Gemini 2.5 Flash"
+    except Exception as exc:
+        return fallback_explanation(row) + f"\n\n_Gemini unavailable ({type(exc).__name__}); showing the built-in explanation._", "Built-in explanation · fallback"
+    return fallback_explanation(row), "Built-in explanation · configure GEMINI_API_KEY in secrets.toml"
+
+
 
 def fallback_explanation(row):
     return (
@@ -130,65 +149,50 @@ def fallback_explanation(row):
 
 
 def get_official_explanation(record):
-    """Explain only details the user has supplied and confirmed."""
-    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    """Explain only user-entered and user-confirmed details; no independent verification claim."""
     facts = (
-        f"Vehicle number: {record['vehicle_number']}\n"
-        f"Challan/reference ID: {record['challan_id'] or 'Not supplied'}\n"
-        f"Offence: {record['offence']}\n"
-        f"Legal section/reference: {record['section'] or 'Not supplied'}\n"
-        f"Date: {record['challan_date'] or 'Not supplied'}\n"
-        f"Location: {record['location'] or 'Not supplied'}\n"
-        f"Amount shown on user-provided record: INR {record['amount']}\n"
-        f"Status shown on user-provided record: {record['status']}\n"
+        f"Source: Details entered and confirmed by the user after checking the official portal. "
+        f"This app has not independently verified the record.\\n"
+        f"Vehicle number: {record['vehicle_number']}\\n"
+        f"Challan/reference ID: {record['challan_id'] or 'Not supplied'}\\n"
+        f"Offence: {record['offence']}\\n"
+        f"Legal section/reference: {record['section'] or 'Not supplied'}\\n"
+        f"Date: {record['challan_date'] or 'Not supplied'}\\n"
+        f"Location: {record['location'] or 'Not supplied'}\\n"
+        f"Amount shown: INR {record['amount']}\\n"
+        f"Status shown: {record['status']}\\n"
         f"Additional details: {record['recorded_details'] or 'Not supplied'}"
     )
-
-    if api_key and Groq:
-        try:
-            client = Groq(api_key=api_key)
-            result = client.chat.completions.create(
-                model=MODEL,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are a careful Indian traffic-challan information assistant. "
-                            "Explain the user-provided challan details in simple language using headings: "
-                            "What it means, Why it matters, What to verify, Next step. "
-                            "Use only the supplied information. Do not invent legal provisions, penalties, "
-                            "evidence, dates, or outcomes. If a legal section or fact is missing, say it is "
-                            "not provided. Do not claim that this record has been independently verified. "
-                            "Say this is an informational explanation, not a legal determination."
-                        ),
-                    },
-                    {"role": "user", "content": facts},
-                ],
-                temperature=0.2,
-                max_tokens=450,
-            )
-            return result.choices[0].message.content, "AI explanation · Groq GPT-OSS 20B"
-        except Exception as exc:
-            return (
-                "The AI service is currently unavailable. Please verify the details on the official "
-                "eChallan portal. This app has not independently verified this record.\n\n"
-                f"Service detail: {type(exc).__name__}"
-            ), "Built-in explanation · fallback"
-
+    prompt = (
+        "You are ChallanWise Gemini AI Guide, an informational Indian traffic-challan assistant. "
+        "Explain the user-provided details using headings: What it means, Why it matters, What to verify, "
+        "Next step. Use only the supplied facts. Do not invent legal provisions, penalties, evidence, "
+        "dates, or outcomes. If information is missing, say it is not supplied. Do not claim that you "
+        "independently verified the record. State that this is informational, not a legal determination.\\n\\n"
+        + facts
+    )
+    try:
+        answer = ask_gemini(prompt)
+        if answer:
+            return answer, "AI explanation · Gemini 2.5 Flash"
+    except Exception as exc:
+        return (
+            "Gemini is currently unavailable. Please verify the details directly on the official portal. "
+            "This app has not independently verified the record.\\n\\n"
+            f"Service detail: {type(exc).__name__}"
+        ), "Built-in explanation · fallback"
     return (
-        f"**What it means**\n\n{record['offence']}\n\n"
-        f"**Details supplied**\n\n"
-        f"Vehicle: {record['vehicle_number']}\n\n"
-        f"Amount shown: ₹{record['amount']:,}\n\n"
-        f"Status shown: {record['status']}\n\n"
-        f"Additional details: {record['recorded_details'] or 'None supplied.'}\n\n"
-        "**What to verify**\n\n"
-        "Check the vehicle number, challan/reference ID, offence, date, amount, status and issuing "
-        "authority directly on the official portal. This app has not independently verified the record.\n\n"
-        "**Next step**\n\n"
-        "Use the official eChallan portal to verify the record before paying or disputing it. "
+        f"**What it means**\\n\\n{record['offence']}\\n\\n"
+        f"**Details supplied**\\n\\nVehicle: {record['vehicle_number']}\\n\\n"
+        f"Amount shown: ₹{record['amount']:,}\\n\\nStatus shown: {record['status']}\\n\\n"
+        f"Additional details: {record['recorded_details'] or 'None supplied.'}\\n\\n"
+        "**What to verify**\\n\\nCheck the vehicle number, challan/reference ID, offence, date, "
+        "amount, status and issuing authority directly on the official portal. This app has not "
+        "independently verified the record.\\n\\n"
+        "**Next step**\\n\\nUse the official portal to verify the record before paying or disputing it. "
         "This explanation is informational, not a legal determination."
-    ), "Built-in explanation · add Groq key to enable AI"
+    ), "Built-in explanation · configure GEMINI_API_KEY in secrets.toml"
+
 
 init_db()
 
@@ -203,8 +207,8 @@ with st.sidebar:
     st.markdown("**Data source**")
     st.caption("Local SQLite sample database")
     st.markdown("**AI model**")
-    st.caption("Groq · GPT-OSS 20B")
-    st.markdown("[Get a free Groq API key](https://console.groq.com/keys)")
+    st.caption("Google Gemini · 2.5 Flash")
+    st.markdown("[Get a Gemini API key](https://aistudio.google.com/app/apikey)")
 
 st.markdown("""
 <div class="hero">
@@ -289,6 +293,64 @@ if "results" in st.session_state:
                 st.dataframe(paid[["challan_id","offence","challan_date","amount","status"]], use_container_width=True, hide_index=True)
         st.caption("All records, dates and amounts in this prototype are fabricated test data. Confirm every real challan directly on the official portal.")
 
+
+st.divider()
+st.markdown("## 🌐 Human-in-the-loop official portal lookup")
+st.write(
+    "Open the official portal in a visible Chrome window. Complete CAPTCHA and OTP yourself, "
+    "then review the records shown by the portal. ChallanWise does not solve CAPTCHA, bypass OTP, "
+    "or scrape protected records."
+)
+portal_col1, portal_col2 = st.columns(2)
+with portal_col1:
+    if st.button("Open e-Challan portal in Chrome", use_container_width=True, type="primary"):
+        if webdriver is None:
+            st.error("Selenium is not installed. Run: pip install selenium")
+        else:
+            try:
+                driver = st.session_state.get("challanwise_driver")
+                if driver is None:
+                    options = ChromeOptions()
+                    options.add_argument("--start-maximized")
+                    driver = webdriver.Chrome(options=options)
+                    st.session_state["challanwise_driver"] = driver
+                driver.get(PAYMENT_URL)
+                st.session_state["portal_opened"] = "e-Challan"
+                st.success("Chrome opened. Complete CAPTCHA/OTP manually in that browser.")
+            except Exception as exc:
+                st.error(f"Could not open Chrome: {type(exc).__name__}. Check that Google Chrome is installed.")
+with portal_col2:
+    if st.button("Open VAHAN portal in Chrome", use_container_width=True):
+        if webdriver is None:
+            st.error("Selenium is not installed. Run: pip install selenium")
+        else:
+            try:
+                driver = st.session_state.get("challanwise_driver")
+                if driver is None:
+                    options = ChromeOptions()
+                    options.add_argument("--start-maximized")
+                    driver = webdriver.Chrome(options=options)
+                    st.session_state["challanwise_driver"] = driver
+                driver.get("https://vahan.parivahan.gov.in/")
+                st.session_state["portal_opened"] = "VAHAN"
+                st.success("Chrome opened. Complete any required verification manually.")
+            except Exception as exc:
+                st.error(f"Could not open Chrome: {type(exc).__name__}. Check that Google Chrome is installed.")
+
+if st.session_state.get("portal_opened"):
+    st.info(
+        f"{st.session_state['portal_opened']} opened in Chrome. After you finish the official "
+        "verification, manually enter only the details you are authorized to use in the form below."
+    )
+if st.button("Close ChallanWise Chrome session"):
+    driver = st.session_state.pop("challanwise_driver", None)
+    if driver is not None:
+        try:
+            driver.quit()
+        except Exception:
+            pass
+    st.session_state.pop("portal_opened", None)
+    st.success("ChallanWise browser session closed.")
 
 st.divider()
 st.markdown("## 🧾 Official challan")
@@ -415,10 +477,10 @@ with st.expander("How this prototype works"):
     1. The registration number is normalized and format-checked.
     2. The app searches a local SQLite database.
     3. The user can request an AI-generated plain-language explanation.
-    4. The Official Challan section accepts details the user has verified and supplied; it does not fetch government records.
+    4. Selenium opens official portals in visible Chrome; the user completes CAPTCHA/OTP manually. ChallanWise does not solve CAPTCHA or scrape protected records.\n    5. The Official Challan section accepts details the user has verified and supplied; it does not fetch government records.
     5. Optional PDF text preview helps the user read a document; the user must confirm and enter the values.
     6. Payment/verification opens the official eChallan portal; this app never collects payment details.
 
     **Production requirement:** Replace the demo database with an authorized government or approved data-provider integration. Do not scrape the portal, bypass CAPTCHA, or expose vehicle/challan data without authorization and appropriate consent.
     """)
-st.caption("ChallanWise · Prototype build · Not affiliated with any government department.")
+st.caption("ChallanWise · Human-in-the-loop prototype · Not affiliated with any government department.")
